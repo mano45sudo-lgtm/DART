@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -49,6 +50,23 @@ DRUG_WEIGHT_DELTA_12W = {
     "sglt2": -0.8,
     "insulin": +0.8,
 }
+
+
+#: Agents that keep lowering glucose no matter how low it already is. This is why
+#: DRUG_SIDE_EFFECTS marks only these two with a hypoglycemia label: everything else
+#: is glucose-dependent and loses effect as the patient approaches normal.
+GLUCOSE_INDEPENDENT_DRUGS = {"insulin", "sulfonylurea"}
+
+
+def _response_scale(hba1c: float) -> float:
+    """
+    Fraction of a glucose-dependent agent's label effect still available at this HbA1c.
+
+    Full effect at 7.0% and above, tapering to nothing near the non-diabetic floor.
+    Without this the per-week effect is constant, so stacking drugs walks the patient
+    down to whatever floor exists and parks there.
+    """
+    return _clip((hba1c - 4.9) / 2.1, 0.0, 1.0)
 
 
 DRUG_SIDE_EFFECTS = {
@@ -192,16 +210,20 @@ def _treatment_effect_weekly(
     side_effects: List[Dict[str, Any]] = []
     weekly_cost = 0.0
 
+    # Glycemic response shrinks as the patient approaches normal; weight effects do not.
+    resp = _response_scale(state.hba1c)
+
     # lifestyle as continuous intensity
     lifestyle = float(_clip(state.lifestyle_intensity, 0.0, 1.0))
     weekly_cost += DRUG_COST_WEEKLY_USD["lifestyle"] * lifestyle
-    dhba1c = (DRUG_HBA1C_DELTA_12W["lifestyle"] / 12.0) * lifestyle
+    dhba1c = (DRUG_HBA1C_DELTA_12W["lifestyle"] / 12.0) * lifestyle * resp
     dbmi = (DRUG_WEIGHT_DELTA_12W["lifestyle"] / 12.0) * lifestyle
 
     # medications (dose 0..1)
     for drug, meta in state.meds.items():
         dose = float(_clip(float(meta.get("dose", 1.0)), 0.0, 1.0))
-        dhba1c += (DRUG_HBA1C_DELTA_12W.get(drug, 0.0) / 12.0) * dose
+        drug_resp = 1.0 if drug in GLUCOSE_INDEPENDENT_DRUGS else resp
+        dhba1c += (DRUG_HBA1C_DELTA_12W.get(drug, 0.0) / 12.0) * dose * drug_resp
         dbmi += (DRUG_WEIGHT_DELTA_12W.get(drug, 0.0) / 12.0) * dose
         weekly_cost += DRUG_COST_WEEKLY_USD.get(drug, 0.0) * max(dose, 0.25)
 
@@ -238,7 +260,7 @@ def progression_step(
     One-week stochastic progression with treatment effects + natural history.
     Returns updated state + info.
     """
-    prev = PatientState(**{**state.__dict__})
+    prev = copy.deepcopy(state)  # deep: meds / last_side_effects must not alias live state
 
     # Natural disease drift: insulin resistance + beta cell decline cause upward pressure on HbA1c.
     ir = profile.insulin_resistance
@@ -253,11 +275,19 @@ def progression_step(
     noise_bmi = float(rng.normal(0.0, 0.08))
 
     # update
+    # Floors must sit below the hypoglycemia threshold (70 mg/dL) or overtreatment is
+    # free: 40 mg/dL is severe neuroglycopenic hypoglycemia, 4.0% the low end of the
+    # non-diabetic HbA1c range. The old 70.0 / 4.8 floors pinned overtreated patients
+    # exactly at the rubric's penalty threshold.
     state.week += 1
-    state.hba1c = _clip(state.hba1c + baseline_drift + dhba1c_tx + noise_hba1c, 4.8, 14.5)
+    state.hba1c = _clip(state.hba1c + baseline_drift + dhba1c_tx + noise_hba1c, 4.0, 14.5)
+    # dfpg_tx already carries the treatment arm as N(28.0 * dhba1c_tx, 4), so only the
+    # natural-history arm is converted here. Adding 28.7 * dhba1c_tx on top counted
+    # treatment twice (~57 mg/dL per HbA1c point) and walked FPG below the level its
+    # own HbA1c implies, onto the 40 mg/dL floor, on any horizon past ~20 weeks.
     state.fasting_glucose = _clip(
-        state.fasting_glucose + 28.7 * (baseline_drift + dhba1c_tx) + dfpg_tx + float(rng.normal(0.0, 6.0)),
-        70.0,
+        state.fasting_glucose + 28.7 * baseline_drift + dfpg_tx + float(rng.normal(0.0, 6.0)),
+        40.0,
         400.0,
     )
     state.bmi = _clip(state.bmi + dbmi_tx + noise_bmi, 16.0, 55.0)
@@ -327,8 +357,11 @@ def apply_treatment_action(
         drug = str(action.get("drug", "none"))
         dose = float(action.get("dose", 1.0))
 
+        # dose_adjust tunes an existing drug only; it must not initiate therapy
+        if a_type == "dose_adjust" and drug not in state.meds:
+            info["action_errors"].append("dose_adjust_drug_not_started")
         # contraindications (soft enforce): block if unsafe
-        if drug == "metformin" and state.egfr < 30.0:
+        elif drug == "metformin" and state.egfr < 30.0:
             info["action_errors"].append("contra_metformin_egfr<30")
         elif drug == "sglt2" and state.egfr < 30.0:
             info["action_errors"].append("contra_sglt2_egfr<30")
@@ -406,8 +439,9 @@ class PatientTwin:
                 "ckd": self.state.ckd,
                 "cvd": self.state.cvd,
                 "lifestyle_intensity": self.state.lifestyle_intensity,
-                "meds": self.state.meds,
-                "last_side_effects": self.state.last_side_effects,
+                # copied, not aliased: callers store these dicts as trajectory history
+                "meds": {d: dict(m) for d, m in self.state.meds.items()},
+                "last_side_effects": [dict(e) for e in self.state.last_side_effects],
                 "cumulative_cost_usd": self.state.cumulative_cost_usd,
                 "adherence": self.state.adherence,
             },
